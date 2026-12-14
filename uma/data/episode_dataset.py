@@ -22,7 +22,8 @@ key                        shape / dtype         meaning
 ``tracked_valid``          (M,) bool             tracker output usable at this step
 =========================  ====================  =========================================================
 
-Episode record: ``instruction`` (text) and ``moving_points`` ((M,) bool, the points that move during the episode).
+Episode record: ``instruction`` (text; empty if the episode has none) and ``moving_points`` ((M,) bool, the points
+that move during the episode).
 
 ``scripts/track_points.py`` fills ``tracked_points`` / ``tracked_visible`` / ``tracked_valid`` / ``moving_points``
 from the RGB-D frames, so a dataset can be written without them first. Episodes need at least 2 steps.
@@ -327,6 +328,8 @@ class EpisodeDataset(SingleCamDataset):
         points, visible, valid = steps["tracked_points"].float(), steps["tracked_visible"].bool(), steps["tracked_valid"].bool()
         moving = record.get("moving_points", None)
         moving = moving_points_from_tracks(points, visible, valid) if moving is None else torch.as_tensor(np.asarray(moving), dtype=torch.bool)
+        # An empty instruction means none: the episode's samples are conditioned on the motion prompt (or nothing).
+        instruction = str(record["instruction"]).strip()
         images = self.image_buffers[b]
         depth = images["depth"].get_at(start).float()
         context = {
@@ -335,7 +338,7 @@ class EpisodeDataset(SingleCamDataset):
             "extrinsics": steps["extrinsics"][0].float(),
             "achieved_flows": torch.cat([points, (visible & valid).float()[..., None]], dim=-1), # (T, M, 4)
             "flow_moving_mask": moving,
-            "language_instructions": np.array([str(record["instruction"])]),
+            "language_instructions": np.array([instruction] if instruction else [], dtype=str),
             "language_instructions_post_annotated": False,
             "initial_frame_rgb": images["rgb"].get_at(start),
             "initial_frame_depth": torch.nan_to_num(depth, nan=0.0),
