@@ -17,14 +17,24 @@ dependencies = [
     "hydra-core",
     "diffusers",
     "tensordict",
-    "unienv>=1.0.0",
-    "xbarray[torch]>=1.0.0",
+    "unienv>=1.1.0",
+    "xbarray[torch]>=1.2.0",
     "huggingface_hub",
 ]
 
 [project.optional-dependencies]
 # Plotting in examples/forward_pass.py (--plot).
 examples = ["matplotlib"]
+# Fine-tuning (training/train.py) on data in the per-episode format (uma/data/episode_dataset.py).
+train = [
+    "accelerate",
+    "wandb",
+    "tqdm",
+    "h5py",
+    "hdf5plugin>=4.4.0",
+    "opencv-python",
+    "av",
+]
 
 [tool.setuptools.packages.find]
 include = ["uma*"]

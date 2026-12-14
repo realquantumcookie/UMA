@@ -1,0 +1,14 @@
+# Fine-tuning data in the per-episode format (uma/data/episode_dataset.py): dataset directories, glob patterns
+# allowed, given on the command line, e.g. 'dataset.paths=[/data/my_task_*]'.
+defaults:
+  - default
+
+_target_: uma.data.episode_dataset.EpisodeDataset
+pred_action: true
+valid_action: true
+pred_flow: true
+valid_flow: true
+use_achieved_action: false
+seed: ${seed}
+paths: ???
+episode_cache_size: 64

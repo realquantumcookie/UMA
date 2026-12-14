@@ -103,6 +103,92 @@ def spec_freeze(
         flow_spec=anchor.expand_as(flow_spec_context['flow_spec']).contiguous(),
     )
 
+def random_redirect_rotation(
+    batch_size : int,
+    device : torch.device,
+    dtype : torch.dtype,
+    min_angle : float = float(np.pi / 2),
+    direction : Optional[torch.Tensor] = None, # (B, 3)
+) -> torch.Tensor:
+    """Random rotations (B, 3, 3) by angles uniform in [min_angle, pi]. With ``direction``, each axis is random but
+    perpendicular to that row's direction, so the direction turns by exactly the sampled angle (an axis along the
+    direction would leave it unchanged); rows with a near-zero direction get a uniformly random axis."""
+    axis = torch.randn(batch_size, 3, device=device, dtype=dtype)
+    if direction is not None:
+        direction = direction.to(dtype)
+        perpendicular = torch.linalg.cross(direction, axis, dim=-1)
+        has_direction = direction.norm(dim=-1, keepdim=True) > 1e-6
+        axis = torch.where(has_direction & (perpendicular.norm(dim=-1, keepdim=True) > 1e-9), perpendicular, axis)
+    axis = F.normalize(axis, dim=-1)
+    angle = min_angle + (np.pi - min_angle) * torch.rand(batch_size, device=device, dtype=dtype)
+    x, y, z = axis.unbind(-1)
+    zero = torch.zeros_like(x)
+    K = torch.stack([zero, -z, y, z, zero, -x, -y, x, zero], dim=-1).reshape(batch_size, 3, 3)
+    sin, cos = angle.sin()[:, None, None], angle.cos()[:, None, None]
+    return torch.eye(3, device=device, dtype=dtype) + sin * K + (1.0 - cos) * (K @ K)
+
+def spec_redirect(
+    flow_spec_context : UMAFlowSpecInputContext,
+    rotation : torch.Tensor, # (B, 3, 3)
+) -> UMAFlowSpecInputContext:
+    """Same initial observation (scene and starting keypoint positions), motion turned to another direction — a
+    contrastive hard negative. Each keypoint's displacement from its first valid position is rotated, so the
+    trajectories start where the positive's do but go elsewhere; static keypoints stay static."""
+    flow_spec = flow_spec_context['flow_spec'] # (B, T_fs, M_fs, 3)
+    anchor = spec_first_valid_anchor(flow_spec, flow_spec_context['valid_mask']) # (B, 1, M_fs, 3)
+    displacement = flow_spec - anchor
+    redirected = anchor + torch.einsum('bij,btmj->btmi', rotation.to(flow_spec.dtype), displacement)
+    return dict_replace(flow_spec_context, flow_spec=redirected)
+
+def spec_drift(
+    flow_spec_context : UMAFlowSpecInputContext,
+    scale : float = 1.0,
+    min_deviation : float = 0.02,
+    point_noise_ratio : float = 0.25,
+    generator : Optional[torch.Generator] = None,
+) -> UMAFlowSpecInputContext:
+    """Same initial observation, motion pushed off course by cascading Gaussian noise — a contrastive hard negative.
+
+    Each step's offset is the previous step's offset plus fresh noise (a random walk), so the deviation grows along
+    the trajectory from zero at each keypoint's first valid step. The walk is shared by all keypoints (they drift
+    together, like an object carried elsewhere) plus independent per-keypoint noise of ``point_noise_ratio`` times
+    that, and each keypoint's walk is scaled by its own motion relative to the spec's largest, so static keypoints
+    stay static. The shared walk is rescaled so its final offset is exactly ``max(scale * largest motion,
+    min_deviation)`` meters: the negative ends that far from the positive. A spec with no motion drifts as a whole.
+    """
+    flow_spec = flow_spec_context['flow_spec'] # (B, T_fs, M_fs, 3)
+    valid_mask = flow_spec_context['valid_mask'].bool() # (B, T_fs, M_fs)
+    B, T_fs, M_fs, _ = flow_spec.shape
+    compute_dtype = torch.float32
+    anchor = spec_first_valid_anchor(flow_spec, valid_mask).to(compute_dtype) # (B, 1, M_fs, 3)
+
+    last_valid_idx = (T_fs - 1) - torch.argmax(valid_mask.flip(1).int(), dim=1) # (B, M_fs)
+    last_pos = torch.gather(
+        flow_spec.to(compute_dtype), dim=1, index=last_valid_idx[:, None, :, None].expand(-1, 1, -1, 3),
+    ) # (B, 1, M_fs, 3)
+    point_valid = valid_mask.any(dim=1) # (B, M_fs)
+    point_motion = torch.where(point_valid, (last_pos - anchor)[:, 0].norm(dim=-1), 0.0) # (B, M_fs)
+    largest_motion = torch.nan_to_num(point_motion.amax(dim=1), nan=0.0) # (B,)
+    has_motion = largest_motion > 1e-4
+    point_weight = torch.where(
+        has_motion[:, None], point_motion / torch.clamp(largest_motion[:, None], min=1e-4), 1.0,
+    ) # (B, M_fs)
+    deviation = torch.clamp(scale * largest_motion, min=min_deviation) # (B,)
+
+    def noise(*shape):
+        return torch.randn(*shape, device=flow_spec.device, dtype=compute_dtype, generator=generator)
+
+    shared_walk = torch.cumsum(noise(B, T_fs, 1, 3), dim=1) # (B, T_fs, 1, 3)
+    point_walk = torch.cumsum(noise(B, T_fs, M_fs, 3), dim=1) # (B, T_fs, M_fs, 3)
+    # Offsets relative to each keypoint's first valid step, so every trajectory still starts where the positive's does.
+    first_valid_idx = torch.argmax(valid_mask.int(), dim=1) # (B, M_fs)
+    walk = shared_walk + point_noise_ratio * point_walk
+    walk = walk - torch.gather(walk, dim=1, index=first_valid_idx[:, None, :, None].expand(-1, 1, -1, 3))
+    shared_end = (shared_walk[:, -1, 0] - shared_walk[:, 0, 0]).norm(dim=-1) # (B,)
+    walk = walk * (deviation / torch.clamp(shared_end, min=1e-6))[:, None, None, None]
+    drifted = flow_spec + (walk * point_weight[:, None, :, None]).to(flow_spec.dtype)
+    return dict_replace(flow_spec_context, flow_spec=drifted)
+
 def spec_mean_displacement(
     flow_spec_context : UMAFlowSpecInputContext,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1358,6 +1444,11 @@ class UMAActor(PolicyActor[Dict[str, Any], Dict[str, Any]]):
         se3_mirror_prob : float = 0.5,
         se3_rotation_max_angle : float = float(np.pi / 6),
         contrastive_hard_negative_specs : bool = True,
+        contrastive_redirected_negatives : int = 0,
+        contrastive_redirect_min_angle : float = float(np.pi / 2),
+        contrastive_drift_negatives : int = 0,
+        contrastive_drift_scale : float = 1.0,
+        contrastive_drift_min_deviation : float = 0.02,
         prompt_tuning : bool = False,
     ):
         nets = {
@@ -1419,6 +1510,11 @@ class UMAActor(PolicyActor[Dict[str, Any], Dict[str, Any]]):
         self.se3_mirror_prob = se3_mirror_prob
         self.se3_rotation_max_angle = se3_rotation_max_angle
         self.contrastive_hard_negative_specs = contrastive_hard_negative_specs
+        self.contrastive_redirected_negatives = int(contrastive_redirected_negatives)
+        self.contrastive_redirect_min_angle = float(contrastive_redirect_min_angle)
+        self.contrastive_drift_negatives = int(contrastive_drift_negatives)
+        self.contrastive_drift_scale = float(contrastive_drift_scale)
+        self.contrastive_drift_min_deviation = float(contrastive_drift_min_deviation)
         self.rng = torch.Generator(device=torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu'))
         self.rng.manual_seed(torch.initial_seed())  # follows the (per-rank) global seed
         self.prompt_tuning = prompt_tuning
@@ -1880,6 +1976,27 @@ class UMAActor(PolicyActor[Dict[str, Any], Dict[str, Any]]):
                 model_additional_context_items.append(spec_time_reverse(main_spec_context))
                 model_additional_context_items.append(spec_freeze(main_spec_context))
                 contrastive_hard_negative_flags.extend([True, True])
+                # Same initial observation and starting positions, different motion: the positive's displacements
+                # turned by a random rotation (axis perpendicular to its mean displacement, angle in
+                # [contrastive_redirect_min_angle, pi]), so the overall motion goes at least that far elsewhere.
+                main_flow_spec = main_spec_context['flow_spec']
+                main_displacement, _ = spec_mean_displacement(main_spec_context) # (B, 3)
+                for _ in range(self.contrastive_redirected_negatives):
+                    rotation = random_redirect_rotation(
+                        main_flow_spec.shape[0], main_flow_spec.device, torch.float32,
+                        min_angle=self.contrastive_redirect_min_angle,
+                        direction=main_displacement.float(),
+                    )
+                    model_additional_context_items.append(spec_redirect(main_spec_context, rotation))
+                    contrastive_hard_negative_flags.append(True)
+                # Same start, motion pushed off course by a cascading Gaussian random walk (spec_drift).
+                for _ in range(self.contrastive_drift_negatives):
+                    model_additional_context_items.append(spec_drift(
+                        main_spec_context,
+                        scale=self.contrastive_drift_scale,
+                        min_deviation=self.contrastive_drift_min_deviation,
+                    ))
+                    contrastive_hard_negative_flags.append(True)
 
             # Motion-readout targets, ordered like the spec tokens: main spec
             # first, then each additional item. Language items get an invalid

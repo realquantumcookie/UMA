@@ -1,0 +1,75 @@
+defaults:
+  # Training data in the per-episode format (uma/data/episode_dataset.py); see conf/dataset/episodes.yaml.
+  - dataset: episodes
+  # The released network (uma/configs/uma.yaml, found through hydra.searchpath below).
+  - configs@model: uma
+  - _self_
+
+# Hydra configuration
+hydra:
+  searchpath:
+    - pkg://uma
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra:job.num}
+
+# Training-time model settings on top of the released configuration.
+model:
+  actor:
+    # Flow-matching training t in (0.001, 0.9]: leave out the near-clean range (t = 1 is clean data).
+    max_train_timestep: 0.9
+
+# Main experiment configuration
+experiment_name: "UNNAMED_EXPERIMENT"
+seed: 42
+debug_gradient: false  # Set to true to debug gradients
+compile_forward: false  # torch.compile the feature extractor's forward (~20% faster steps, ~5 min compile)
+
+# Logging
+wandb:
+  project: "uma"
+  entity: null
+  mode: "disabled"  # online, offline, disabled
+  name: ${experiment_name}-${now:%Y-%m-%d-%H-%M-%S}  # if null, will be auto-generated
+
+# Checkpointing
+checkpoint:
+  save_interval: 1  # save every N epochs
+  actor_save_path: "./checkpoints/${now:%Y-%m-%d-%H-%M-%S}-${experiment_name}"  # path to checkpoint directory (null to use hydra output dir)
+  # Weights-only warm start (optimizer and scheduler stay fresh): a released checkpoint's name (uma_pretrain,
+  # downloaded from Hugging Face) or a local checkpoint file; null trains from scratch.
+  actor_init_path: uma_pretrain
+  actor_init_exclude: []  # weight name patterns the warm start leaves at their new initialization
+  actor_load_step_i: -1  # None: no loading, <0: load latest, >=0: load specific step
+  prefix: "epoch_"  # prefix for checkpoint files
+  keep_last_n: 1  # keep only the last N checkpoints (null to keep all)
+
+# Training control
+num_epochs: 15
+lr_warmup_steps: 1000  # linear LR warmup, in optimizer steps
+log_interval: 1000      # log metrics every N steps
+disable_tqdm: false    # disable progress bars for cluster runs
+
+# The motion-readout probe starts at a zero prediction; its auxiliary loss weight ramps up linearly.
+motion_readout_loss_schedule:
+  initial_weight: 0.05
+  final_weight: 0.1
+  warmup_steps: 5000
+
+# DataLoader parameters
+dataloader:
+  batch_size: 16
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+  worker_nice: 0  # >0 lowers the workers' CPU priority below the (launch-bound) main processes
+  collate_fn: null
+  samples_per_epoch: null  # weighted sampling only: samples drawn per epoch (null: the dataset's size)
+
+# Accelerate configuration for multi-GPU training
+accelerate:
+  gradient_accumulation_steps: 1
+  mixed_precision: bf16  # fp16, bf16, or no, or null for `accelerate config` and `ACCELERATE_MIXED_PRECISION` defaults
+  cpu: false  # set to true for CPU-only training

@@ -18,8 +18,8 @@ pretrained on a mix of simulated robot data, real robot data and human videos (w
 then fine-tuned for a robot and its tasks. At test time it is conditioned on a *motion prompt*: the desired 3D
 trajectory of a few points on the object to move, or on a language instruction.
 
-> **Release status.** This release contains the model and inference code. The simulation evaluation code is being
-> cleaned up and will be released in the coming weeks.
+> **Release status.** This release contains the model, inference and fine-tuning code (data format, point tracking
+> and training). The simulation evaluation code is being cleaned up and will be released in the coming weeks.
 
 ## Installation
 
@@ -28,7 +28,7 @@ Python 3.10+. Install [PyTorch](https://pytorch.org/get-started/locally/) for yo
 ```bash
 git clone https://github.com/realquantumcookie/UMA.git
 cd UMA
-pip install -e ".[examples]"
+pip install -e ".[examples]"   # '.[examples,train]' for fine-tuning
 ```
 
 The vision-language encoder ([SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224)) is downloaded from
@@ -38,7 +38,7 @@ Hugging Face on first use.
 
 | Checkpoint | Description |
 | --- | --- |
-| [`quantumcookie/UMA` / `uma_pretrain.pt`](https://huggingface.co/quantumcookie/UMA) | Pretrained on simulation, real robot and human-video data (EMA weights, 523 MB) |
+| [`quantumcookie/UMA` / `uma_pretrain.pt`](https://huggingface.co/quantumcookie/UMA) | Pretrained on simulation, real robot and human-video data (trained and EMA weights, 1.0 GB) |
 
 `load_model()` downloads it on first use (cached by `huggingface_hub`); pass a file path to load your own checkpoint.
 
@@ -125,6 +125,63 @@ camera's `rgb` / `depth` / `intrinsics` / `extrinsics`, `eef_position`, `eef_qua
 `tracked_points` (`(B, M, 5)`, current step only) and optionally `wrist_rgb`, all in the conventions above. Batched
 environments can restart some sub-environments with `policy.reset(context, observation, mask=done)`. The policy
 expects a 15 Hz control rate.
+
+## Fine-tuning
+
+Fine-tuning takes your robot's demonstrations as a UniEnv replay buffer with episode records, adds 3D point
+tracks to them, and trains from the pretrained checkpoint.
+
+**1. Write your data.** A dataset is one [UniEnv](https://github.com/UniEnvOrg/UniEnv) replay buffer (UniEnv >= 1.1)
+holding all its episodes, each a segment of steps with an episode record. RGB is stored as HEVC video, depth as
+16-bit lossless video, and everything else in HDF5. Each step has
+the view camera's `rgb`, `depth` (m), `intrinsics` and `extrinsics` (robot base -> camera), `eef_position`,
+`eef_quaternion_wxyz`, `gripper` (`0` open, `1` closed), the commanded `action` (position, quaternion wxyz,
+gripper) and optionally `wrist_rgb`. Each episode's record holds its language `instruction`. The full schema is in
+`uma/data/episode_dataset.py`. Record at 15 Hz, the model's control rate. `examples/write_episodes.py` writes one from a
+directory of `.npz` exports, one file per episode (its docstring lists the arrays):
+
+```bash
+python examples/write_episodes.py my_recordings/ data/my_task_raw
+```
+
+Or write the buffer from your own code: `uma.data.create_episode_buffer`, then
+`rb.extend(steps, episode_data={"instruction": ...})` for each episode and `rb.dumps(path)`.
+
+**2. Track points.** `scripts/track_points.py` picks query points on the first frame of each episode, using
+[SAM 3](https://huggingface.co/facebook/sam3) masks of the objects you name plus random scene points. It tracks
+them in 3D with [TAPIP3D](https://github.com/realquantumcookie/TAPIP3D), marks the ones that move, and writes a copy of the
+dataset with the tracks:
+
+```bash
+python scripts/track_points.py data/my_task_raw data/my_task --objects "spatula" "utensil holder" \
+    --tapip3d_dir /path/to/TAPIP3D --debug_dir tracking_debug/
+```
+
+This needs a CUDA GPU and a checkout of our [TAPIP3D fork](https://github.com/realquantumcookie/TAPIP3D), which
+builds with recent PyTorch (we use 2.9), with its compiled `pointops2` extension and `checkpoints/tapip3d_final.pth`
+(see its installation instructions). SAM 3 is gated on Hugging Face: accept
+its license and log in first. `--debug_dir` saves each episode's first frame with the masks and query points; check
+it to see that the objects were found. Episodes with too few moving points (`--min_moving_points`) are skipped.
+
+**3. Train.** `training/train.py` starts from the released checkpoint (`checkpoint.actor_init_path=uma_pretrain`,
+downloaded on first use) with a fresh optimizer:
+
+```bash
+# One GPU
+python training/train.py "dataset.paths=[data/my_task]" num_epochs=5 experiment_name=my_task
+# Several GPUs
+accelerate launch --multi_gpu --num_processes 2 training/train.py "dataset.paths=[data/my_task]" \
+    dataloader.batch_size=32 num_epochs=5 experiment_name=my_task
+```
+
+`dataset.paths` takes several directories and glob patterns. Checkpoints go to `checkpoints/<date>-<experiment_name>/`
+and load with `load_model("checkpoints/.../epoch_<n>.pt")`. Training options are in `conf/config.yaml`. For example,
+`wandb.mode=online` logs to Weights & Biases, and `compile_forward=true` gives about 20% faster steps after a few
+minutes of compilation. The model's options are in `uma/configs/uma.yaml`, set with `model.<key>=...`. The
+contrastive loss on the motion-prompt encoder uses hard negatives that start from the positive's initial observation
+but move differently: played backwards, frozen, turned to another direction
+(`model.actor.contrastive_redirected_negatives`) and pushed off course by a cascading Gaussian random walk
+(`model.actor.contrastive_drift_negatives`).
 
 ## Citation
 

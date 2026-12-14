@@ -1,0 +1,65 @@
+
+# Flow randomization configuration
+augmentation_config:
+  _target_: uma.data.base.FlowDataAugmentationConfig
+
+  # Config for contrastive learning
+  n_contrastive_positive_fs_per_batch: 1
+  n_contrastive_positive_language_per_batch: 1
+
+  # Config for tokenizing language
+  language_max_length: 64
+
+  # Config for selecting M
+  min_tracked_flow_points: 1
+  max_tracked_flow_points: 16
+  min_flow_spec_points: 1
+  max_flow_spec_points: 16
+  p_flow_nonmoving: 0.1
+  p_tracked_flow_nonmoving: 0.8
+
+  # Config for selecting T
+  min_flow_timesteps: 2
+  max_flow_timesteps: 16
+  p_truncate_flow: 0.3
+  use_distance_sampling: false
+
+  # Config for perturbing tracked flows
+  p_perturb_individual_tracked_flow: 0.3
+  perturb_tracked_flows_std: 0.015
+  perturb_tracked_flows_occluded_std: 0.2
+
+  # Config for instruction tokens
+  importance_language_instruction: 1.0
+  importance_flow_spec: 1.0
+  importance_empty_condition: 0.1
+
+  # Config for masked tokens
+  flow_token_mask_cfg:
+    _target_: uma.data.base.IndividualTokenMaskConfig
+    p_dropout_channel: 0.2
+    p_dropout_all_past: 0.4
+    p_dropout_current_time: 0.0
+    p_dropout_all_future: 0.0
+    p_dropout_all_far_future: 0.2
+    p_dropout_individual: 0.05
+    p_pred_all_past: 0.1
+    # Future/far-future flows are always predicted, never given as inputs:
+    # ground-truth future flows leak the task and let the policy ignore the
+    # task specification. Actions keep p_pred < 1 so action-conditioned flow
+    # generation still gets trained.
+    p_pred_all_future: 1.0
+    p_pred_all_far_future: 1.0
+    p_pred_keypoint: 0.0
+    p_pred_individual: 0.0
+  
+  action_token_mask_cfg:
+    _target_: uma.data.base.IndividualTokenMaskConfig
+    p_dropout_channel: 0.2
+    p_dropout_all_past: 0.2
+    p_dropout_current_time: 0.0
+    p_dropout_all_future: 0.0
+    p_dropout_all_far_future: 0.2
+    p_pred_all_past: 0.1
+    p_pred_all_future: 0.8
+    p_pred_all_far_future: 0.8

@@ -64,8 +64,9 @@ actor:
   action_clip_position: 0.02 # Max position (in meters) for action prediction, used for clipping the target actions during training
   flow_clip_position: 0.02 # Max position (in meters) for flow prediction, used for clipping the target flows during training
   # Per-axis RMS displacement from the current end effector, per token position (8 history incl. current, 16 future,
-  # far future 32/64/128), measured over the simulated DROID training data; floor 2 mm. Re-measure before training
-  # on data with a different motion scale (e.g. real DROID).
+  # far future 32/64/128), measured over the simulated DROID training data; floor 2 mm. Keep these when fine-tuning
+  # the released checkpoint (its outputs are scaled by them); re-measure only to train from scratch on data with a
+  # different motion scale.
   action_position_std: [0.0172, 0.015, 0.0127, 0.0104, 0.008, 0.0055, 0.0029, 0.002, 0.0115, 0.0129, 0.0146, 0.0163, 0.0182, 0.0201, 0.0221, 0.024, 0.026, 0.028, 0.0299, 0.0319, 0.0338, 0.0357, 0.0376, 0.0395, 0.0647, 0.1117, 0.1629]
   num_training_steps: 10000000
   timesteps_test: 10
@@ -96,5 +97,15 @@ actor:
   se3_mirror_prob: 0.0
   se3_rotation_max_angle: 0.5236 # ~30 deg yaw about gravity
   contrastive_hard_negative_specs: true
+  # Extra hard negatives (with contrastive_hard_negative_specs), all sharing the positive's initial observation and
+  # starting keypoint positions but moving differently. 0 disables each kind.
+  # Redirected: the positive's displacements turned by a random rotation (angle in [min_angle, pi] rad).
+  contrastive_redirected_negatives: 2
+  contrastive_redirect_min_angle: 1.5708 # 90 deg
+  # Drifted: the positive plus a cascading Gaussian random walk (each step's offset = previous offset + new noise),
+  # from zero at the start; the walk ends max(scale * largest keypoint motion, min_deviation m) off course.
+  contrastive_drift_negatives: 2
+  contrastive_drift_scale: 1.0
+  contrastive_drift_min_deviation: 0.02
   encoder_type: ${model.feature_extractor.encoder_type}
   prompt_tuning: false
